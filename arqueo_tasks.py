@@ -61,32 +61,32 @@ FAILED_DIR = os.path.join(DATA_DIR, 'z_failed')
 SICAL_WINDOWS = {
     'main_menu': 'regex:.*FMenuSical',
     'arqueo': 'regex:.*SICAL II 4.2 mtec40',
-    'consulta': 'regex:.*FConsulta.*Operaciones',
-    'filtros': 'regex:.*FFiltrosAvanzados',
-    'confirm_dialog': 'regex:.*Confirmación',
-    'information_dialog': 'regex:.*Información',
-    'error_dialog': 'regex:.*Error',
-    'visual_documentos': 'regex:.*Visualizador de Documentos de SICAL v2'
+    'consulta': '*regex:.*SICAL II 4.2 ConOpera',
+    'filtros': 'regex:.*SICAL II 4.2 FilOpera',
+    'confirm_dialog': 'regex:.*Confirm',
+    'information_dialog': 'regex:.*Information',
+    'error_dialog': 'regex:.*mtec40',
+    'visual_documentos': 'regex:.*Visualizador de Documentos de SICAL v2',
+    'print_dialog': 'regex:.*Imprimir',
 }
 
 # SICAL Menu Paths
 MENU_PATH_CONSULTA = (
     'CONSULTAS AVANZADAS',
-    'PRESUPUESTARIAS',
     'CONSULTA DE OPERACIONES'
 )
 
 # Consulta Form Paths
 CONSULTA_FORM_PATHS = {
-    'filtros_button': 'path:"2|2|1"',
-    'id_operacion': 'path:"3|2|3"',
-    'imprimir_button': 'path:"2|7"',
-    'estado_documento': 'path:"3|2|5"',
-    'salir_button': 'path:"2|10"'
+    'filtros_button': 'name:"Filtros" and path:"1|7"',
+    'id_operacion': 'class:"TEdit" and path:"1|38"',
+    'imprimir_button': 'name:"Imprimir" and path:"1|4"',
+    'estado_documento': 'class:"TEdit" and path:"1|28"',
+    'salir_button': 'path:"1|2" and name:"Salir"'
 }
 
 # Filtros Form Paths
-FILTROS_FORM_PATHS = {
+GENERATED_FILTROS_FORM_PATHS = {
     'tercero': 'path:"3|1|1|1|6"',
     'fecha_desde': 'path:"3|1|1|1|3"',
     'fecha_hasta': 'path:"3|1|1|1|5"',
@@ -97,6 +97,20 @@ FILTROS_FORM_PATHS = {
     'consultar_button': 'path:"2|2"',
     'cerrar_button': 'path:"2|5"',
     'num_registros': 'path:"3|2|2"'
+}
+
+FILTROS_FORM_PATHS = {
+    'tercero': 'class:"TEdit" and path:"2|34"',
+    'fecha_desde': 'control:"EditControl" and path:"2|29"',
+    'fecha_hasta': 'control:"EditControl" and path:"2|18"',
+    'funcional': 'class:"TEdit" and path:"2|39"',
+    'economica': 'class:"TEdit" and path:"2|38"',
+    'importe_desde': 'class:"TEdit" and path:"2|5"',
+    'importe_hasta': 'class:"TEdit" and path:"2|4"',
+    'caja': 'class:"Edit" and path:"2|16|1"',
+    'consultar_button': 'class:"TBitBtn" and name:"Consultar"',
+    'num_registros': 'class:"TEdit" and path:"1|1|2"',
+    'cerrar_button': 'control:"ButtonControl" and name:"Cerrar"',
 }
 
 # Visual Documentos Paths
