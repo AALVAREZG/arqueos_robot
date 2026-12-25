@@ -303,7 +303,9 @@ def test_no_se_reutiliza_la_ventana_de_consulta():
 
     assert 'already open, reusing' not in fuente
     assert '_dejar_sical_sin_ventanas_de_consulta()' in fuente
-    assert 'abrir_ventana_opcion_en_menu' in fuente
+    assert '_abrir_desde_menu(' in fuente
+    assert 'abrir_ventana_opcion_en_menu(' in inspect.getsource(
+        arqueo_tasks._abrir_desde_menu)
 
 
 @pytest.mark.unit

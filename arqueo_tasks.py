@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Dict, Any, Optional, Callable
 
 # Third-party imports
-import comtypes
 from robocorp import windows
 from robocorp.tasks import task
 
@@ -200,10 +199,21 @@ from logging_setup import (
 configure_logging()  # idempotent; entrypoints may also call it
 arqueo_logger = get_logger(__name__)
 
+# Plazos maximos de lo que se vigila: se sigue en cuanto aparece.
+PLAZO_VENTANA = 15.0
+PLAZO_DIALOGO = 10.0
+PLAZO_CONSULTA = 15.0   # resultado de Consultar
+PLAZO_VALIDAR = 30.0    # SICAL graba la operacion entre el Yes y el OK
+
+BOTON_NUEVO = 'class:"TBitBtn" and name:"Nuevo"'
+BOTON_CONFIRMAR_NUEVO = 'class:"TButton" and path:"1|2"'
+
 # Finalization flag constant
 FINALIZE_SUFFIX = '_FIN'
 
-from sical_ui_utils import wait_for_window
+from sical_ui_utils import (
+    PAUSA_CLIC, vigilar, vigilar_control, vigilar_ventana, wait_for_window,
+)
 
 def check_finalize_flag(texto: str) -> tuple:
     """
@@ -289,7 +299,7 @@ class SicalWindowManager:
         self.ventana_arqueo = None
 
     def find_arqueo_window(self, timeout: float = 5.0):
-        return wait_for_window(SICAL_WINDOWS['arqueo'], timeout=timeout)
+        return vigilar_ventana(SICAL_WINDOWS['arqueo'], BOTON_NUEVO, timeout)
 
     def close_window(self):
         if self.ventana_arqueo:
@@ -531,11 +541,12 @@ def _despachar_modales(ventana, intentos: int = 3) -> int:
         log_warn(arqueo_logger, 'DUP-CHECK',
                  'modal de SICAL descartado: ' + (texto or '(sin texto)'))
         try:
-            boton.click()
+            boton.click(wait_time=PAUSA_CLIC)
         except Exception:  # noqa: BLE001
             break
         cerrados += 1
-        time.sleep(0.2)
+        vigilar(lambda: not ventana.find('class:"TMessageForm"', timeout=0,
+                                         raise_error=False), timeout=1.0)
 
     return cerrados
 
@@ -567,7 +578,7 @@ def _esperar_cierre(ventana, patron: str, timeout: float) -> bool:
             conf = ventana.find('class:"TButton" and name:"No"', timeout=0,
                                 raise_error=False)
             if conf:
-                conf.click()
+                conf.click(wait_time=PAUSA_CLIC)
         except Exception:  # noqa: BLE001 - la ventana puede irse a mitad
             pass
         if time.monotonic() >= fin:
@@ -591,7 +602,7 @@ def _cerrar_ventana_sical(patron: str, etiqueta: str, fase: str = 'DUP-CHECK') -
 
     for locator in ('class:"TBitBtn" and name:"Salir"', 'name:"Cerrar"'):
         try:
-            boton = ventana.find(locator, search_depth=8, timeout=0.5,
+            boton = ventana.find(locator, search_depth=8, timeout=0,
                                  raise_error=False)
         except Exception:  # noqa: BLE001
             boton = None
@@ -599,7 +610,7 @@ def _cerrar_ventana_sical(patron: str, etiqueta: str, fase: str = 'DUP-CHECK') -
             continue
 
         try:
-            boton.click()
+            boton.click(wait_time=PAUSA_CLIC)
         except Exception:  # noqa: BLE001
             continue
 
@@ -615,6 +626,48 @@ def _dejar_sical_sin_ventanas_de_consulta() -> None:
     """Cierra FilOpera y ConOpera, en ese orden (la hija primero)."""
     _cerrar_ventana_sical(SICAL_WINDOWS['filtros'], 'Filtros')
     _cerrar_ventana_sical(SICAL_WINDOWS['consulta'], 'Consulta')
+
+
+def _abrir_desde_menu(clave: str, listo: str, rapido: bool = True):
+    """Abre una ventana desde el menu y la vigila hasta que responde.
+
+    Devuelve (menu_ok, ventana). Deja en el rastro cuanto fue del menu y
+    cuanto de SICAL: `aparece_s` y `lista_s` cuentan desde el doble clic.
+    """
+    inicio = time.monotonic()
+    menu_ok = abrir_ventana_opcion_en_menu(SICAL_MENU_PATHS[clave], rapido=rapido)
+    tiempos = {'menu_s': round(time.monotonic() - inicio, 3)}
+    ventana = None
+    if menu_ok:
+        ventana = vigilar_ventana(SICAL_WINDOWS[clave], listo,
+                                  PLAZO_VENTANA, tiempos)
+    run_trace.event('apertura', ventana=clave, rapido=rapido, **tiempos)
+    return menu_ok, ventana
+
+
+def _registros_encontrados(filtros_window) -> int:
+    """El numero de registros que muestra FilOpera ahora; 0 si no hay."""
+    campo = filtros_window.find(FILTROS_FORM_PATHS['num_registros'],
+                                timeout=0, raise_error=False)
+    texto = (campo.get_value() or '').strip() if campo else ''
+    return int(texto) if texto.isdigit() else 0
+
+
+def _esperar_resultado_consulta(filtros_window, timeout: float = PLAZO_CONSULTA):
+    """Vigila el resultado de Consultar: 0 (aviso de SICAL) o N registros.
+
+    None si no llega ninguna de las dos señales: entonces NO se sabe si hay
+    duplicado, y quien llame no debe contabilizar.
+    """
+    def resultado():
+        if filtros_window.find('class:"TMessageForm" and name:"Error"',
+                               timeout=0, raise_error=False):
+            return (0,)
+        n = _registros_encontrados(filtros_window)
+        return (n,) if n else None
+
+    visto = vigilar(resultado, timeout)
+    return visto[0] if visto else None
 
 
 def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
@@ -649,8 +702,10 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
         # Y se abre siempre desde el menu, como hace `gastos_robot`.
         ventana_consulta = None
         for attempt in (1, 2):
-            if not abrir_ventana_opcion_en_menu(SICAL_MENU_PATHS['consulta'],
-                                                rapido=attempt == 1):
+            menu_ok, ventana_consulta = _abrir_desde_menu(
+                'consulta', CONSULTA_FORM_PATHS['filtros_button'],
+                rapido=attempt == 1)
+            if not menu_ok:
                 if attempt == 2:
                     result.status = OperationStatus.FAILED
                     result.error = 'Failed to open Consulta window'
@@ -658,7 +713,6 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
                 time.sleep(1.0)
                 continue
 
-            ventana_consulta = wait_for_window(SICAL_WINDOWS['consulta'], timeout=15.0)
             if ventana_consulta:
                 break
 
@@ -677,11 +731,13 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
             result.error = 'Filtros button not found'
             return result
         else:
-            filtros_btton.click()
+            filtros_btton.click(wait_time=PAUSA_CLIC)
 
-        time.sleep(0.5)
-
-        filtros_window = wait_for_window(SICAL_WINDOWS['filtros'], timeout=15.0)
+        tiempos = {}
+        filtros_window = vigilar_ventana(
+            SICAL_WINDOWS['filtros'], FILTROS_FORM_PATHS['importe_desde'],
+            PLAZO_VENTANA, tiempos)
+        run_trace.event('apertura', ventana='filtros', **tiempos)
 
         if not filtros_window:
             result.status = OperationStatus.FAILED
@@ -693,11 +749,11 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
         interval = 0.02
         # Arqueo operation type
         arqueo_option = filtros_window.find(FILTROS_FORM_PATHS['arqueos_option'])
-        arqueo_option.click()
+        arqueo_option.click(wait_time=PAUSA_CLIC)
 
         # Tercero
         tercero_field = filtros_window.find(FILTROS_FORM_PATHS['tercero'])
-        tercero_field.double_click()
+        tercero_field.double_click(wait_time=PAUSA_CLIC)
         tercero_field.send_keys(datos_arqueo['tercero'], interval=interval, wait_time=wait_time, send_enter=True)
 
         # Date range (same date for from and to).
@@ -718,7 +774,7 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
 
         # Caja
         caja_field = filtros_window.find(FILTROS_FORM_PATHS['caja'])
-        caja_field.click()
+        caja_field.click(wait_time=PAUSA_CLIC)
         caja_field.send_keys(datos_arqueo['caja'], interval=0.01, wait_time=wait_time, send_enter=True)
 
         # Total of aplicaciones
@@ -742,35 +798,40 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
         
         # Amount range
         importe_desde = filtros_window.find(FILTROS_FORM_PATHS['importe_desde'])
-        importe_desde.double_click()
+        importe_desde.double_click(wait_time=PAUSA_CLIC)
         importe_desde.send_keys(total_importe_str, interval=0.01, wait_time=wait_time, send_enter=True)
 
         importe_hasta = filtros_window.find(FILTROS_FORM_PATHS['importe_hasta'])
-        importe_hasta.double_click()
+        importe_hasta.double_click(wait_time=PAUSA_CLIC)
         importe_hasta.send_keys(total_importe_str, interval=0.01, wait_time=wait_time, send_enter=True)
 
-        
+        # Un aviso o un numero ANTERIORES a Consultar se tomarian por su
+        # resultado: con cualquiera de los dos ya no se puede saber.
+        if _esperar_resultado_consulta(filtros_window, timeout=0) is not None:
+            result.status = OperationStatus.FAILED
+            result.error = ('Duplicate check error: SICAL ya mostraba un aviso '
+                            'o registros antes de consultar')
+            return result
 
         # Execute search
-        filtros_window.find(FILTROS_FORM_PATHS['consultar_button']).click()
-        time.sleep(1.0)
+        inicio_consulta = time.monotonic()
+        filtros_window.find(FILTROS_FORM_PATHS['consultar_button']).click(
+            wait_time=PAUSA_CLIC)
+        num_registros = _esperar_resultado_consulta(filtros_window)
+        run_trace.event('consulta_duplicados', registros=num_registros,
+                        segundos=round(time.monotonic() - inicio_consulta, 3))
 
-        # Check for results
-        modal_error = filtros_window.find(
-            'class:"TMessageForm" and name:"Error"',
-            timeout=1.5,
-            raise_error=False
-        )
+        if num_registros is None:
+            log_fail(arqueo_logger, 'DUP-CHECK', 'Consultar no dio resultado')
+            result.status = OperationStatus.FAILED
+            result.error = ('Duplicate check error: Consultar no dio aviso ni '
+                            f'registros en {PLAZO_CONSULTA:g} s')
+            return result
 
-        if not modal_error:
+        if num_registros:
             # Records found - potential duplicate
-            num_registros_element = filtros_window.find(FILTROS_FORM_PATHS['num_registros'], raise_error=False)
-            if num_registros_element:
-                num_registros = num_registros_element.get_value()
-                log_warn(arqueo_logger, 'DUP-CHECK', f'{num_registros} similar record(s) found - possible duplicate')
-                result.similiar_records_encountered = int(num_registros) if num_registros else 0
-            else:
-                result.similiar_records_encountered = 1  # At least one found
+            log_warn(arqueo_logger, 'DUP-CHECK', f'{num_registros} similar record(s) found - possible duplicate')
+            result.similiar_records_encountered = num_registros
 
             # Issue a confirmation token so the producer can override this
             # abort via duplicate_policy='force_create'. Bound to the original
@@ -1061,8 +1122,6 @@ def setup_sical_window(window_manager: SicalWindowManager) -> bool:
     The mtec40 arqueo window can take a while to open. Reuse it if already
     open, otherwise open via menu with one retry and a longer wait.
     """
-    rama_arqueo = SICAL_MENU_PATHS['arqueo']
-
     # Reuse the window if it is already open (avoids opening a duplicate
     # session via the menu).
     ventana = _ventana_abierta(SICAL_WINDOWS['arqueo'])
@@ -1072,13 +1131,14 @@ def setup_sical_window(window_manager: SicalWindowManager) -> bool:
         return True
 
     for attempt in (1, 2):
-        if not abrir_ventana_opcion_en_menu(rama_arqueo, rapido=attempt == 1):
+        menu_ok, ventana = _abrir_desde_menu('arqueo', BOTON_NUEVO,
+                                             rapido=attempt == 1)
+        if not menu_ok:
             if attempt == 2:
                 return False
             time.sleep(1.0)
             continue
 
-        ventana = window_manager.find_arqueo_window(timeout=15.0)
         if ventana:
             window_manager.ventana_arqueo = ventana
             return True
@@ -1106,9 +1166,6 @@ def process_arqueo_operation(ventana_arqueo, datos_arqueo: Dict[str, Any],
         # Phase 1: Initialize form and fill data
         # Note: Duplicate check is now performed in operacion_arqueo() before opening this window
         log_phase(arqueo_logger, 'FILL', f'writing main panel + {len(datos_arqueo.get("aplicaciones", []))} aplicacion line(s)')
-        ventana_arqueo.find('class:"TBitBtn" and name:"Nuevo"').click()  # New button
-        ventana_arqueo.find('class:"TButton" and path:"1|2"').click()  # Confirm
-
         fill_main_panel_data(ventana_arqueo, datos_arqueo, result)
 
         if result.status != OperationStatus.FAILED:
@@ -1162,93 +1219,119 @@ def process_arqueo_operation(ventana_arqueo, datos_arqueo: Dict[str, Any],
 RAMAS_DEL_ROBOT = ('consulta', 'arqueo')
 
 
-def _hoja_a_la_vista(app, nombre: str):
-    """El item del arbol si esta dentro de la parte visible; si no, None.
+# Ramas de primer nivel que se pliegan en el recorrido completo.
+RAICES_DEL_MENU = (
+    'GASTOS', 'INGRESOS', 'OPERACIONES NO PRESUPUESTARIAS', 'TESORERIA',
+    'CONTABILIDAD GENERAL', 'TERCEROS',
+    'GASTOS CON FINANCIACION AFECTADA \\ PROYECTO',
+    'PAGOS A JUSTIFICAR Y ANTICIPOS DE CAJA FIJA', 'ADMINISTRACION DEL SISTEMA',
+    'TRANSACCIONES ESPECIALES', 'CONSULTAS AVANZADAS', 'FACTURAS',
+    'OFICINA DE PRESUPUESTO', 'INVENTARIO CONTABLE',
+)
 
-    Un item desplegado pero fuera de la zona visible se encuentra igual, y el
-    doble clic falla o cae en otro sitio: por eso se mira el rectangulo.
+
+class _ArbolMenu:
+    """El arbol del menu, leido UNA vez.
+
+    Medido el 25/12/2026 sobre el menu real: sus 182 items cuelgan todos
+    directamente del arbol -las hojas no son hijas de su rama-, estan en la
+    lista aunque su rama este plegada, y ninguno dice si esta desplegado. Lo
+    unico que distingue a uno que se puede pulsar es su rectangulo: vacio si
+    esta plegado o fuera de la parte visible.
+
+    Leerlos cuesta ~0,4 s, lo mismo que buscar uno solo: por eso se leen una
+    vez y no se busca cada item.
     """
-    hoja = app.find(f'control:"TreeItemControl" and name:"{nombre}"',
-                    timeout=0, raise_error=False)
-    if not hoja:
-        return None
-    arbol = app.find('control:"TreeControl"', timeout=0, raise_error=False)
-    if not arbol:
-        return None
-    _, top, _, bottom = hoja.rectangle
-    _, a_top, _, a_bottom = arbol.rectangle
-    return hoja if a_top <= top and bottom <= a_bottom else None
+
+    def __init__(self, app):
+        self.control = app.find('control:"TreeControl"',
+                                timeout=2.0).ui_automation_control
+        self.items = [(c.Name, c) for c in self.control.GetChildren()
+                      if c.ControlTypeName == 'TreeItemControl']
+
+    def ruta(self, nombres):
+        """Los items de la ruta, buscando cada uno a partir del anterior: asi
+        un nombre repetido en otra rama no puede confundirse."""
+        encontrados, desde = [], 0
+        for nombre in nombres:
+            for i in range(desde, len(self.items)):
+                if self.items[i][0] == nombre:
+                    encontrados.append(self.items[i][1])
+                    desde = i + 1
+                    break
+            else:
+                raise windows.ElementNotFound(
+                    f'"{nombre}" no esta en el menu de SICAL (ruta {nombres})')
+        return encontrados
+
+    def a_la_vista(self, item) -> bool:
+        """Entero dentro de la parte visible: si no, el doble clic falla o cae
+        en otro sitio."""
+        r, a = item.BoundingRectangle, self.control.BoundingRectangle
+        return r.bottom > r.top and a.top <= r.top and r.bottom <= a.bottom
+
+    def desplegar(self, nombres):
+        for rama in self.ruta(nombres[:-1]):
+            rama.SendKeys('{ADD}', waitTime=0.01)
+
+    def plegar_todo(self):
+        for nombre, item in self.items:
+            if nombre in RAICES_DEL_MENU:
+                item.SendKeys('{SUBTRACT}', waitTime=0.01)
 
 
 def abrir_ventana_opcion_en_menu(menu_a_buscar, rapido: bool = True):
     '''Abre la opcion de menu `menu_a_buscar` (tupla rama..., hoja).
 
-    Con `rapido`, si la hoja ya esta a la vista se abre con un doble clic sin
-    tocar el resto del arbol (medido: ~5 s menos por apertura). Si no, se
-    pliega todo y se despliegan las ramas de RAMAS_DEL_ROBOT, para que la
-    siguiente apertura si encuentre su hoja a la vista.'''
+    Prueba tres caminos, del mas corto al mas largo:
+      directo   la hoja ya esta a la vista: doble clic.
+      rama      se despliega solo su rama, sin tocar el resto.
+      completo  se pliega todo y se despliegan las RAMAS_DEL_ROBOT, para que
+                la siguiente apertura si encuentre su hoja a la vista.
+    Con `rapido=False` va al completo sin intentar los otros dos.
 
-    app = windows.find_window('regex:.*FMenuSical', raise_error=False, timeout=10.0)
+    Nunca hace doble clic en una hoja que no este a la vista.'''
+    inicio = time.monotonic()
+    app = windows.find_window('regex:.*FMenuSical', raise_error=False,
+                              timeout=10.0, wait_time=PAUSA_CLIC)
     if not app:
         log_fail(arqueo_logger, 'SICAL-OPEN', 'SICAL main menu window not found - app may be closed')
         return False
+    menu_encontrado = time.monotonic()
 
-    if not menu_a_buscar:
-        menu_a_buscar = SICAL_MENU_PATHS['arqueo']
+    menu_a_buscar = menu_a_buscar or SICAL_MENU_PATHS['arqueo']
+    arbol = _ArbolMenu(app)
+    hoja = arbol.ruta(menu_a_buscar)[-1]
+    arbol_leido = time.monotonic()
 
-    app.foreground_window()
-    hoja = menu_a_buscar[-1]
+    def visible(plazo):
+        return vigilar(lambda: arbol.a_la_vista(hoja), plazo)
 
-    if rapido:
-        item = _hoja_a_la_vista(app, hoja)
-        if item:
-            item.double_click()
-            return True
+    camino = 'directo' if rapido and visible(0) else None
+    if rapido and not camino:
+        arbol.desplegar(menu_a_buscar)
+        camino = 'rama' if visible(0.5) else None
+    if not camino:
+        arbol.plegar_todo()
+        rutas = [SICAL_MENU_PATHS[r] for r in RAMAS_DEL_ROBOT]
+        if menu_a_buscar not in rutas:
+            rutas.append(menu_a_buscar)
+        for ruta in rutas:
+            arbol.desplegar(ruta)
+        camino = 'completo' if visible(1.0) else None
 
-    retraer_todos_elementos_del_menu()
+    if camino:
+        hoja.DoubleClick(simulateMove=False, waitTime=PAUSA_CLIC)
+    else:
+        log_warn(arqueo_logger, 'SICAL-OPEN',
+                 f'"{menu_a_buscar[-1]}" no queda a la vista en el menu')
 
-    rutas = [SICAL_MENU_PATHS[r] for r in RAMAS_DEL_ROBOT]
-    if menu_a_buscar not in rutas:
-        rutas.append(menu_a_buscar)
-    for ruta in rutas:
-        for element in ruta[:-1]:
-            element = app.find(f'control:"TreeItemControl" and name:"{element}"', timeout=0.05)
-            element.send_keys(keys='{ADD}', wait_time=0.01)
-
-    app.find(f'control:"TreeItemControl" and name:"{hoja}"').double_click()
-    return True
-
-@task
-def retraer_todos_elementos_del_menu():
-    '''Repliega todos los elementos del menu'''
-    # Initialize COM for Windows UI Automation if called independently
-    try:
-        comtypes.CoInitialize()
-        com_initialized = True
-    except OSError:
-        # COM already initialized (e.g., when called from operacion_arqueo)
-        com_initialized = False
-
-    try:
-        tree_elements = ['GASTOS', 'INGRESOS', 'OPERACIONES NO PRESUPUESTARIAS', 'TESORERIA',
-                         'CONTABILIDAD GENERAL', 'TERCEROS', 'GASTOS CON FINANCIACION AFECTADA \ PROYECTO',
-                         'PAGOS A JUSTIFICAR Y ANTICIPOS DE CAJA FIJA', 'ADMINISTRACION DEL SISTEMA',
-                         'TRANSACCIONES ESPECIALES', 'CONSULTAS AVANZADAS', 'FACTURAS',
-                         'OFICINA DE PRESUPUESTO', 'INVENTARIO CONTABLE']
-
-        app = windows.find_window('regex:.*FMenuSical')
-        for element in tree_elements:
-            element = app.find(f'control:"TreeItemControl" and name:"{element}"',
-                               search_depth=2, timeout=0.01)
-            #element.send_keys(keys='{ADD}')
-            element.send_keys(keys='{SUBTRACT}', wait_time=0.01)
-    finally:
-        # Only uninitialize if we initialized it in this function
-        if com_initialized:
-            try:
-                comtypes.CoUninitialize()
-            except Exception as e:
-                arqueo_logger.warning(f"Error uninitializing COM: {e}")
+    run_trace.event(
+        'menu', opcion=menu_a_buscar[-1], camino=camino,
+        buscar_menu_s=round(menu_encontrado - inicio, 3),
+        leer_arbol_s=round(arbol_leido - menu_encontrado, 3),
+        recorrer_s=round(time.monotonic() - arbol_leido, 3))
+    return camino is not None
 
 
 # Desde la actualizacion de SICAL el orden UIA del panel principal cambia al
@@ -1279,53 +1362,109 @@ def _dbedit_panel(ventana_arqueo, campo: str):
     return (izq if columna == 'izq' else der)[fila]
 
 
+def _panel_listo(ventana_arqueo) -> bool:
+    """Sin dialogo encima y con los campos del panel ya editables."""
+    if ventana_arqueo.find('class:"TMessageForm"', timeout=0, raise_error=False):
+        return False
+    fecha = ventana_arqueo.find('class:"TDBDateEdit"', timeout=0,
+                                raise_error=False)
+    return bool(fecha and fecha.ui_automation_control.IsEnabled
+                and _dbedit_panel(ventana_arqueo, 'caja'))
+
+
 def _campo_num_orden(ventana_arqueo):
     edits = ventana_arqueo.find_many('class:"TEdit"', search_strategy="all")
     return min(edits, key=lambda e: e.rectangle[1])
+
+
+class _Cronometro:
+    """Tiempo de cada tramo del panel, para el rastro.
+
+    `buscar_*` es localizar el campo y `escribir_*` el clic y las teclas. SICAL
+    procesa las teclas por su cuenta: si va retrasado, lo que tarde se nota en
+    el tramo SIGUIENTE, no en el que las mando.
+    """
+
+    def __init__(self):
+        self.tramos = {}
+        self._t = time.monotonic()
+
+    def marca(self, tramo: str) -> None:
+        ahora = time.monotonic()
+        self.tramos[tramo] = round(ahora - self._t, 3)
+        self._t = ahora
 
 
 def fill_main_panel_data(ventana_arqueo, datos_arqueo: Dict[str, Any], result: OperationResult) -> OperationResult:
     """Fill the main panel data in SICAL form"""
     # Implementation of filling main panel data
     # (Keeping existing logic but with improved error handling)
+    crono = _Cronometro()
     try:
         default_wait_time = 0.02
         ## HACER CLICK EN BOTON NUEVO PARA INICIALIZAR EL FORMULARIO
-        boton_nuevo = ventana_arqueo.find('class:"TBitBtn" and name:"Nuevo"')
-        boton_nuevo.click()
-        boton_confirm = ventana_arqueo.find('class:"TButton" and path:"1|2"')
-        boton_confirm.click()
+        vigilar_control(ventana_arqueo, BOTON_NUEVO).click(wait_time=PAUSA_CLIC)
+        crono.marca('pulsar_nuevo')
+        vigilar_control(ventana_arqueo, BOTON_CONFIRMAR_NUEVO,
+                        PLAZO_DIALOGO).click(wait_time=PAUSA_CLIC)
+        crono.marca('confirmar_nuevo')
+        # El panel no vale hasta que el dialogo se ha ido: con el encima,
+        # `_dbedit_panel` no ve la disposicion que espera.
+        if not vigilar(lambda: _panel_listo(ventana_arqueo), PLAZO_DIALOGO):
+            raise RuntimeError('el panel de arqueo no quedo listo tras Nuevo')
+        crono.marca('panel_listo')
 
         ## INTRODUCIR DATOS PANEL PRINCIPAL
-        fecha_element = ventana_arqueo.find('class:"TDBDateEdit"').double_click()
+        fecha_element = ventana_arqueo.find('class:"TDBDateEdit"')
+        crono.marca('buscar_fecha')
+        fecha_element.double_click(wait_time=PAUSA_CLIC)
         fecha_element.send_keys(
             datos_arqueo["fecha"], interval=0.05, wait_time=default_wait_time
         )
+        crono.marca('escribir_fecha')
 
         caja_element = _dbedit_panel(ventana_arqueo, 'caja')
+        crono.marca('buscar_caja')
         caja_element.send_keys(datos_arqueo["caja"], wait_time=default_wait_time)
+        crono.marca('escribir_caja')
 
-        expediente_element = _dbedit_panel(ventana_arqueo, 'expediente').double_click()
+        expediente_element = _dbedit_panel(ventana_arqueo, 'expediente')
+        crono.marca('buscar_expediente')
+        expediente_element.double_click(wait_time=PAUSA_CLIC)
         expediente_element.send_keys(
             datos_arqueo["expediente"], wait_time=default_wait_time
         )
+        crono.marca('escribir_expediente')
 
-        tercero_element = _dbedit_panel(ventana_arqueo, 'tercero').double_click()
+        tercero_element = _dbedit_panel(ventana_arqueo, 'tercero')
+        crono.marca('buscar_tercero')
+        tercero_element.double_click(wait_time=PAUSA_CLIC)
         tercero_element.send_keys(datos_arqueo["tercero"], wait_time=default_wait_time)
+        crono.marca('escribir_tercero')
 
-        naturaleza_element = ventana_arqueo.find('class:"TComboBox"').click(wait_time=default_wait_time)
+        naturaleza_element = ventana_arqueo.find('class:"TComboBox"')
+        crono.marca('buscar_naturaleza')
+        naturaleza_element.click(wait_time=default_wait_time)
         naturaleza_element.send_keys(
             datos_arqueo.get('naturaleza', '4'), wait_time=default_wait_time)
 
         naturaleza_element.send_keys(keys="{Enter}", wait_time=default_wait_time)
 
-
-
         time.sleep(0.05)
-        descripcion_element = ventana_arqueo.find('class:"TDBMemo"').double_click()
+        crono.marca('escribir_naturaleza')
+        descripcion_element = ventana_arqueo.find('class:"TDBMemo"')
+        crono.marca('buscar_descripcion')
+        descripcion_element.double_click(wait_time=PAUSA_CLIC)
         descripcion_element.send_keys(keys="{Ctrl}{A}", wait_time=default_wait_time)
+        crono.marca('seleccionar_descripcion')
         descripcion_element.send_keys(datos_arqueo["resumen"], wait_time=default_wait_time)
+        crono.marca('escribir_descripcion')
         descripcion_element.send_keys(keys="{Enter}", wait_time=default_wait_time)
+        crono.marca('cerrar_descripcion')
+
+        run_trace.event('panel', letras_descripcion=len(datos_arqueo["resumen"]),
+                        total_s=round(sum(crono.tramos.values()), 3),
+                        **crono.tramos)
 
         ## INTRODUCIR DATOS APLICACIONES CONTABLES
 
@@ -1490,12 +1629,31 @@ def process_aplicaciones(ventana_arqueo, aplicaciones: list,
     # (Keeping existing logic but with improved error handling)
     pass
 
+def _leer_num_orden(ventana_arqueo) -> str:
+    try:
+        return (_campo_num_orden(ventana_arqueo).get_value() or '').strip()
+    except Exception:  # noqa: BLE001 - es solo la referencia para comparar
+        return ''
+
+
+def _numero_nuevo(ventana_arqueo, antes: str) -> Optional[str]:
+    valor = _campo_num_orden(ventana_arqueo).get_value()
+    limpio = (valor or '').strip()
+    return valor if limpio and limpio != antes else None
+
+
 def validate_operation(ventana_arqueo, result: OperationResult) -> OperationResult:
     """Validate the operation in SICAL"""
     try:
-        ventana_arqueo.find('class:"TBitBtn" and name:"Validar"').click()
-        ventana_arqueo.find('class:"TButton" and name:"Yes" and path:"1|2"').click()
-        ventana_arqueo.find('class:"TButton" and name:"OK" and path:"1|1"').click()
+        num_antes = _leer_num_orden(ventana_arqueo)
+        ventana_arqueo.find('class:"TBitBtn" and name:"Validar"').click(
+            wait_time=PAUSA_CLIC)
+        vigilar_control(ventana_arqueo,
+                        'class:"TButton" and name:"Yes" and path:"1|2"',
+                        PLAZO_DIALOGO).click(wait_time=PAUSA_CLIC)
+        vigilar_control(ventana_arqueo,
+                        'class:"TButton" and name:"OK" and path:"1|1"',
+                        PLAZO_VALIDAR).click(wait_time=PAUSA_CLIC)
 
         # Desde la actualizacion de SICAL, tras validar pregunta
         # "Desea Adjuntar Documentacion a la Operacion?"; los documentos van
@@ -1503,10 +1661,15 @@ def validate_operation(ventana_arqueo, result: OperationResult) -> OperationResu
         dialogo_adjuntar = ventana_arqueo.find(
             'class:"TMessageForm" and name:"Confirm"', timeout=5, raise_error=False)
         if dialogo_adjuntar:
-            dialogo_adjuntar.find('class:"TButton" and name:"No"').click()
+            dialogo_adjuntar.find('class:"TButton" and name:"No"').click(
+                wait_time=PAUSA_CLIC)
             log_detail(arqueo_logger, 'VALIDATE', 'dialogo adjuntar documentacion -> No')
 
-        num_operacion = _campo_num_orden(ventana_arqueo).get_value()
+        # SICAL puede tardar en pintar el numero: se espera a que cambie, y si
+        # no cambia se toma lo que haya, como siempre.
+        num_operacion = vigilar(
+            lambda: _numero_nuevo(ventana_arqueo, num_antes), timeout=3.0
+        ) or _campo_num_orden(ventana_arqueo).get_value()
         result.num_operacion = num_operacion
         run_trace.event('validated', num_operacion=num_operacion)
         log_ok(arqueo_logger, 'VALIDATE', f'operation validated -> num_operacion={num_operacion}')
