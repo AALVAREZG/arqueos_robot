@@ -24,6 +24,19 @@ ejecución de diagnostico profundo.
 
 **Nunca lanza.** Un fallo al escribir el rastro no puede tumbar una operación
 contable: todo va en try/except y, como mucho, se pierde una linea.
+
+**El JSONL va a la carpeta común de trazas** (desde el 10/12/2026):
+`~/SicalRobot/trazas/<robot>-AAAA-MM-DD.jsonl`, o `SICAL_TRAZAS_DIR`. Es la
+misma carpeta y el mismo formato que la traza de sical-robot
+(src/services/traza.js), y `task_id` es la misma clave en los dos lados: así
+se cruza lo que mandó la app con lo que hizo el robot, y
+`sical-robot/scripts/trazas-resumen.js` lo agrega todo junto. El texto se
+queda en `logs/` junto al ejecutable, como siempre. Si la carpeta común no se
+puede crear, el JSONL vuelve a `logs/`.
+
+**Las pruebas no escriben en la carpeta común**: con pytest cargado, el JSONL
+se queda en `logs/`. Antes las pruebas llenaban el rastro real de tareas
+`task-12345` que luego había que saber descartar.
 """
 
 import json
@@ -51,7 +64,24 @@ _DIAS_QUE_SE_GUARDAN = 30
 # queda colgado en el arranque, antes de hacer nada-. Costo: una ejecucion de
 # prueba que no termino nunca.
 _lock = threading.RLock()
-_state = {'path_jsonl': None, 'path_log': None, 'task_id': None, 'run_id': None}
+_state = {'path_jsonl': None, 'path_log': None, 'task_id': None, 'run_id': None,
+          'comp': None}
+
+# La traza común guarda un año: para ver tendencias hace falta historia.
+_DIAS_TRAZA_COMUN = 365
+
+
+def _carpeta_comun():
+    """`~/SicalRobot/trazas` (o SICAL_TRAZAS_DIR); None bajo pytest o si falla."""
+    if 'pytest' in sys.modules:
+        return None
+    try:
+        d = os.getenv('SICAL_TRAZAS_DIR') or os.path.join(
+            os.path.expanduser('~'), 'SicalRobot', 'trazas')
+        os.makedirs(d, exist_ok=True)
+        return d
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _app_dir():
@@ -61,9 +91,9 @@ def _app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def _prune(logs_dir):
-    """Borra rastros de mas de _DIAS_QUE_SE_GUARDAN dias."""
-    limite = time.time() - _DIAS_QUE_SE_GUARDAN * 86400
+def _prune(logs_dir, dias=_DIAS_QUE_SE_GUARDAN):
+    """Borra rastros de mas de `dias` dias."""
+    limite = time.time() - dias * 86400
     try:
         for nombre in os.listdir(logs_dir):
             if not (nombre.endswith('.log') or nombre.endswith('.jsonl')):
@@ -96,7 +126,14 @@ def init(prefix, formatter=None, extra=None):
 
             dia = datetime.now().strftime('%Y%m%d')
             _state['path_log'] = os.path.join(logs_dir, f'{prefix}-{dia}.log')
-            _state['path_jsonl'] = os.path.join(logs_dir, f'{prefix}-{dia}.jsonl')
+            comun = _carpeta_comun()
+            if comun:
+                _prune(comun, _DIAS_TRAZA_COMUN)
+                _state['path_jsonl'] = os.path.join(
+                    comun, f"{prefix}-{datetime.now().strftime('%Y-%m-%d')}.jsonl")
+            else:
+                _state['path_jsonl'] = os.path.join(logs_dir, f'{prefix}-{dia}.jsonl')
+            _state['comp'] = prefix
             _state['run_id'] = f"{prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
 
             handler = logging.handlers.RotatingFileHandler(
@@ -157,6 +194,7 @@ def event(name, **campos):
     try:
         registro = {
             'ts': datetime.now().isoformat(timespec='milliseconds'),
+            'comp': _state.get('comp'),
             'run': _state.get('run_id'),
             'event': name,
         }
