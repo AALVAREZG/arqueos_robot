@@ -4,7 +4,9 @@ Small utilities used by any module that drives the SICAL II Windows UI
 through robocorp's ``windows`` library.
 """
 
+import ctypes
 import time
+from ctypes import wintypes
 
 from robocorp import windows
 
@@ -118,3 +120,103 @@ def vigilar_ventana(locator: str, listo: str, timeout: float = 15.0,
     except Exception:  # noqa: BLE001 - quien la use dara el error util
         pass
     return ventana
+
+
+# =============================================================================
+# ¿QUE HAY DELANTE?
+# =============================================================================
+#
+# UIA da el rectangulo de un control aunque otra ventana lo tape, y Windows
+# puede negarse a traer SICAL al frente sin que la libreria lo diga. El raton y
+# el teclado van a lo que haya delante, sea SICAL o no. El 25/12/2026 un doble
+# clic del menu no abrio nada justo despues de lanzar la tarea desde otro
+# programa: por eso se mira antes de pulsar o teclear.
+
+class SicalTapado(RuntimeError):
+    """SICAL no esta a la vista: no se ha pulsado ni tecleado nada."""
+
+
+_user32 = ctypes.WinDLL('user32')
+_user32.WindowFromPoint.argtypes = [wintypes.POINT]
+_user32.WindowFromPoint.restype = wintypes.HWND
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.GetAncestor.restype = wintypes.HWND
+_user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_user32.FindWindowW.restype = wintypes.HWND
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowThreadProcessId.argtypes = [
+    wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_dwmapi = ctypes.WinDLL('dwmapi')
+_dwmapi.DwmGetWindowAttribute.argtypes = [
+    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+
+_GA_ROOT = 2
+_DWMWA_CLOAKED = 14
+
+
+def ventana_en_punto(x: int, y: int):
+    """La ventana que recibiria un clic en ese punto."""
+    return _user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+
+
+def ventana_activa():
+    """La ventana que recibiria las teclas."""
+    return _user32.GetForegroundWindow()
+
+
+def proceso_de(hwnd) -> int:
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def nombre_ventana(hwnd) -> str:
+    """Titulo de la ventana principal a la que pertenece, o su clase."""
+    if not hwnd:
+        return 'ninguna ventana'
+    raiz = _user32.GetAncestor(hwnd, _GA_ROOT) or hwnd
+    texto = ctypes.create_unicode_buffer(200)
+    _user32.GetWindowTextW(raiz, texto, 200)
+    if not texto.value:
+        _user32.GetClassNameW(raiz, texto, 200)
+    return texto.value or 'una ventana sin nombre'
+
+
+def en_otro_escritorio(titulo: str) -> bool:
+    """La ventana existe pero Windows la tiene oculta: esta en otro escritorio
+    virtual, y ahi UIA no la encuentra."""
+    hwnd = _user32.FindWindowW(None, titulo)
+    if not hwnd:
+        return False
+    oculta = wintypes.DWORD()
+    _dwmapi.DwmGetWindowAttribute(hwnd, _DWMWA_CLOAKED, ctypes.byref(oculta),
+                                  ctypes.sizeof(oculta))
+    return bool(oculta.value)
+
+
+def poner_delante(ventana, control, estorbo, timeout: float = 3.0):
+    """Trae `ventana` al frente hasta que `estorbo()` no devuelva nada.
+
+    `estorbo` devuelve el nombre de lo que hay en medio, o None. Si ya esta
+    despejado no se toca nada. Devuelve lo que estorbaba al principio (None si
+    nada) y lanza SicalTapado si no se consigue.
+    """
+    fin = time.monotonic() + timeout
+    al_principio = actual = estorbo()
+    while actual:
+        if time.monotonic() >= fin:
+            raise SicalTapado(
+                f'SICAL no esta a la vista: delante esta "{actual}". No se ha '
+                'pulsado nada; deja SICAL despejado y repite la tarea')
+        # La segunda llega donde la primera no: Windows puede negar el frente
+        # a un programa que no es el que se esta usando.
+        for traer in (ventana.foreground_window, control.SetFocus):
+            try:
+                traer()
+            except Exception:  # noqa: BLE001 - se comprueba mirando
+                pass
+        time.sleep(INTERVALO_VIGILANCIA)
+        actual = estorbo()
+    return al_principio

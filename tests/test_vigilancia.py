@@ -52,6 +52,10 @@ class Control:
                   send_enter=False, **k):
         self.sical.reloj.sleep(wait_time * (2 if send_enter else 1))
         if re.fullmatch(r'\d{8}', keys or ''):
+            if self.sical.pierde_digitos:
+                self.sical.pierde_digitos -= 1
+                self.valor = f'{keys[:2]}/{keys[2]} /    '
+                return self
             self.valor = f'{keys[:2]}/{keys[2:4]}/{keys[4:]}'
         return self
 
@@ -83,7 +87,9 @@ class Ventana(Control):
     def __init__(self, sical, clave):
         super().__init__(sical)
         self.clave, self.modal, self.modal_en = clave, None, 0
-        self.campos = {}
+        self.campos = {
+            arqueo_tasks.FILTROS_FORM_PATHS[c]: Control(sical, valor=v)
+            for c, v in zip(('fecha_desde', 'fecha_hasta'), sical.fechas)}
 
     def foreground_window(self):
         return self
@@ -151,11 +157,13 @@ class SicalFalso:
     ElementNotFound = arqueo_tasks.windows.ElementNotFound
 
     def __init__(self, abre=2.0, dialogo=0.2, consulta=0.5, registros=0,
-                 responde=True, no_abre=()):
+                 responde=True, no_abre=(), pierde_digitos=0,
+                 fechas=('01/01/2026', '31/12/2026')):
         self.reloj = Reloj()
         self.abre, self.dialogo, self.consulta = abre, dialogo, consulta
         self.registros, self.responde, self.no_abre = registros, responde, no_abre
         self.ventanas, self.consultado_en = {}, None
+        self.pierde_digitos, self.fechas = pierde_digitos, fechas
         self.nuevos, self.validadas, self.orden = 0, 0, ''
 
     def abrir(self, clave):
@@ -299,6 +307,31 @@ def test_una_ventana_que_no_abre_falla_con_plazo(ejecutar, clave):
 
 
 @pytest.mark.unit
+def test_una_fecha_a_medias_se_reescribe(ejecutar):
+    e = ejecutar(pierde_digitos=1)
+    assert e.r.status == arqueo_tasks.OperationStatus.COMPLETED, e.r.error
+
+
+@pytest.mark.unit
+def test_si_la_fecha_no_entra_no_se_contabiliza(ejecutar):
+    e = ejecutar(pierde_digitos=99)
+
+    assert e.r.status == arqueo_tasks.OperationStatus.FAILED
+    assert 'no se pudo escribir' in e.r.error
+    assert e.sical.consultado_en is None
+    assert e.sical.nuevos == e.sical.validadas == 0
+    assert e.sical.ventanas == {}
+
+
+@pytest.mark.unit
+def test_cada_cierre_queda_cronometrado(ejecutar):
+    cierres = [c for n, c in ejecutar().eventos if n == 'cierre']
+
+    assert [(c['ventana'], c['boton']) for c in cierres] == [
+        ('Filtros', 'cerrar'), ('Consulta', 'salir'), ('Arqueo', 'salir')]
+
+
+@pytest.mark.unit
 def test_cada_apertura_queda_cronometrada(ejecutar):
     e = ejecutar(abre=4.0)
 
@@ -361,11 +394,12 @@ class ItemMenu:
     def BoundingRectangle(self):
         filas = self.menu.filas()
         if self.i not in filas[:self.menu.caben]:
-            return SimpleNamespace(top=0, bottom=0)
+            return SimpleNamespace(left=0, right=0, top=0, bottom=0)
         y = filas.index(self.i) * 16
-        return SimpleNamespace(top=y, bottom=y + 16)
+        return SimpleNamespace(left=0, right=100, top=y, bottom=y + 16)
 
     def SendKeys(self, tecla, waitTime=0.5):
+        assert not self.menu.tapado, 'teclas enviadas a otro programa'
         self.menu.teclas.append((tecla, self.Name))
         if tecla == '{ADD}':
             self.menu.abiertas.add(self.i)
@@ -374,11 +408,18 @@ class ItemMenu:
 
     def DoubleClick(self, simulateMove=True, waitTime=0.5):
         assert self.BoundingRectangle.bottom, 'doble clic en un item no visible'
+        assert not self.menu.tapado, 'doble clic en otro programa'
         self.menu.pulsado = self.i
 
 
 class MenuFalso:
-    def __init__(self, abiertas=(), caben=20):
+    """Con `tapado`, otro programa esta delante y Windows ignora ese numero de
+    peticiones de traer SICAL al frente."""
+
+    MENU, OTRA = 10, 99      # manejadores de ventana
+
+    def __init__(self, abiertas=(), caben=20, tapado=0):
+        self.tapado = tapado
         self.caben, self.teclas, self.pulsado = caben, [], None
         self.items = [ItemMenu(self, i) for i in range(len(MENU))]
         self.abiertas = {i for i, (n, _) in enumerate(MENU) if n in abiertas}
@@ -392,8 +433,15 @@ class MenuFalso:
             padres.append(i)
         return visibles
 
+    def foreground_window(self):
+        self.tapado = max(0, self.tapado - 1)
+
+    def delante(self, *punto):
+        return self.OTRA if self.tapado else self.MENU
+
     def find(self, locator, **k):
         return SimpleNamespace(ui_automation_control=SimpleNamespace(
+            NativeWindowHandle=self.MENU, SetFocus=lambda: None,
             GetChildren=lambda: self.items,
             BoundingRectangle=SimpleNamespace(top=0, bottom=self.caben * 16)))
 
@@ -407,6 +455,12 @@ def abrir(monkeypatch):
         monkeypatch.setattr(arqueo_tasks, 'time', reloj)
         monkeypatch.setattr(arqueo_tasks.windows, 'find_window',
                             lambda *a, **kw: menu)
+        for nombre, falso in (
+                ('ventana_en_punto', lambda x, y: menu.delante(x, y)),
+                ('ventana_activa', lambda: menu.delante()),
+                ('proceso_de', lambda h: h),
+                ('nombre_ventana', lambda h: 'Otro programa')):
+            monkeypatch.setattr(arqueo_tasks, nombre, falso)
         monkeypatch.setattr(arqueo_tasks.run_trace, 'event',
                             lambda n, **c: eventos.append(c))
         return arqueo_tasks.abrir_ventana_opcion_en_menu(ruta, **k), eventos[-1]['camino']
@@ -457,3 +511,52 @@ def test_menu_no_pulsa_nada_si_la_hoja_no_llega_a_verse(abrir):
     menu = MenuFalso(caben=2)
     assert abrir(menu, RUTA_ARQUEO) == (False, None)
     assert menu.pulsado is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('abiertas, camino', [
+    (RUTA_ARQUEO[:-1], 'directo'), ((), 'rama')])
+def test_menu_tapado_se_trae_al_frente_antes_de_tocar(abrir, abiertas, camino):
+    """25/12/2026: el doble clic no abrio Consulta y se perdieron 17 s."""
+    menu = MenuFalso(abiertas=abiertas, tapado=2)
+    assert abrir(menu, RUTA_ARQUEO) == (True, camino)
+    assert menu.pulsado == 9
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('abiertas', [RUTA_ARQUEO[:-1], ()])
+def test_menu_que_sigue_tapado_no_se_toca(abrir, abiertas):
+    menu = MenuFalso(abiertas=abiertas, tapado=10 ** 6)
+    with pytest.raises(arqueo_tasks.SicalTapado, match='Otro programa'):
+        abrir(menu, RUTA_ARQUEO)
+    assert menu.pulsado is None and menu.teclas == []
+
+
+@pytest.mark.unit
+def test_menu_en_otro_escritorio_lo_dice(abrir, monkeypatch):
+    monkeypatch.setattr(arqueo_tasks, 'en_otro_escritorio', lambda t: True)
+    with pytest.raises(arqueo_tasks.SicalTapado, match='otro escritorio'):
+        abrir(None, RUTA_ARQUEO)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('en_la_apertura', [1, 2])   # Consulta, Arqueo
+def test_sical_tapado_falla_sin_contabilizar(ejecutar, monkeypatch,
+                                             en_la_apertura):
+    veces = []
+    original = arqueo_tasks._abrir_desde_menu
+
+    def tapado(*a, **k):
+        veces.append(a)
+        if len(veces) == en_la_apertura:
+            raise arqueo_tasks.SicalTapado('delante esta "Otro programa"')
+        return original(*a, **k)
+
+    monkeypatch.setattr(arqueo_tasks, '_abrir_desde_menu', tapado)
+    e = ejecutar()
+
+    assert e.r.status == arqueo_tasks.OperationStatus.FAILED
+    assert 'Otro programa' in e.r.error
+    assert len(veces) == en_la_apertura
+    assert e.sical.nuevos == e.sical.validadas == 0
+    assert e.sical.ventanas == {}

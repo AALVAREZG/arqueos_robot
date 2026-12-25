@@ -10,9 +10,9 @@ levanta un modal de Error si la fecha nueva es POSTERIOR a la que hay en
 `fecha_hasta`, y ese modal se cuela como hijo 1 desplazando todos los
 localizadores `2|N` a `3|N`.
 
-El arreglo es ensanchar el tope superior antes de escribir y estrecharlo al
-final. Estas pruebas fijan ese orden, que es lo unico que hace seguros LOS DOS
-casos: fecha nueva posterior y fecha nueva anterior a la que habia.
+Se lee lo que hay en los campos y se elige el orden que nunca invierte el rango;
+si no se puede leer, se ensancha antes el tope superior. Estas pruebas fijan
+los dos casos: fecha nueva posterior y fecha nueva anterior a la que habia.
 """
 
 import inspect
@@ -111,7 +111,9 @@ def test_fecha_con_barras():
     ('01/07/2026', False),
     (None, None),            # ilegible -> quien llama lo acepta
     ('', None),
-    ('  /  /    ', None),
+    ('  /  /    ', False),   # se ve la mascara: no se escribio nada
+    ('31/1 /    ', False),   # a medias (25/12/2026)
+    ('20/ 7/2', False),
     ('basura', None),
 ])
 def test_compara_por_componentes_no_por_digitos(leido, esperado):
@@ -167,8 +169,13 @@ def test_escribe_una_vez_cuando_el_campo_queda_bien():
 
 @pytest.mark.unit
 def test_reintenta_cuando_el_campo_quedo_con_otra_cosa():
-    """Primera lectura: lo que habia antes. Segunda: lo pedido."""
-    campo = CampoFalso(lecturas=['01/07/2026', '03/07/2026'])
+    """La primera escritura se pierde; la segunda entra."""
+    class PierdeLaPrimera(CampoFalso):
+        def get_value(self, *a, **k):
+            return ('31/1 /    ' if len(self.escrituras()) < 4
+                    else '03/07/2026')
+
+    campo = PierdeLaPrimera()
     arqueo_tasks._escribir_fecha(campo, '03072026', 'fecha desde', 0.02)
 
     assert campo.escrituras() == [arqueo_tasks.BORRAR_CAMPO_FECHA, '03072026',
@@ -186,7 +193,7 @@ def test_falla_si_el_campo_no_acepta_la_fecha():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('lectura', [None, '', '  /  /    '])
+@pytest.mark.parametrize('lectura', [None, ''])
 def test_no_bloquea_cuando_el_campo_no_se_puede_leer(lectura):
     """Distinguir 'no legible' de 'vacio' no es posible, y tumbar una operacion
     buena por no poder leer un campo seria peor que el fallo del que protege.
@@ -210,63 +217,91 @@ def test_no_bloquea_si_get_value_revienta():
 
 
 # ---------------------------------------------------------------------------
-# El orden, que es el arreglo de verdad
+# El orden: `desde` nunca por encima de `hasta`
 # ---------------------------------------------------------------------------
 
-def _rango_nunca_invertido(desde_previo, hasta_previo, fecha):
-    """Reproduce la secuencia de escrituras y devuelve los pasos en los que
-    `desde > hasta`, que es lo que hace saltar el modal de SICAL."""
-    desde, hasta = desde_previo, hasta_previo
-    invertidos = []
+class Filtros:
+    """Los dos campos juntos: apunta si en algun momento el rango se invierte,
+    que es lo que en SICAL levanta el modal de Error."""
 
-    def paso(nombre):
-        if desde and hasta and desde > hasta:
-            invertidos.append(nombre)
+    def __init__(self, desde, hasta, legible=True):
+        self.invertido, self.escritas = False, []
+        filtros = self
 
-    hasta = arqueo_tasks.FECHA_TOPE_SUPERIOR[4:8] + arqueo_tasks.FECHA_TOPE_SUPERIOR[2:4] + arqueo_tasks.FECHA_TOPE_SUPERIOR[0:2]
-    paso('1: tope provisional')
-    desde = fecha[4:8] + fecha[2:4] + fecha[0:2]
-    paso('2: fecha desde')
-    hasta = fecha[4:8] + fecha[2:4] + fecha[0:2]
-    paso('3: fecha hasta')
-    return invertidos
+        class Campo(CampoFalso):
+            def __init__(self, nombre, valor):
+                super().__init__(valor)
+                self.nombre = nombre
+
+            def send_keys(self, keys=None, **k):
+                super().send_keys(keys, **k)
+                if keys != arqueo_tasks.BORRAR_CAMPO_FECHA:
+                    filtros.escritas.append((self.nombre, keys))
+                    filtros.mirar()
+                return self
+
+            def get_value(self, *a, **k):
+                return self.valor if legible else None
+
+        self.desde, self.hasta = Campo('desde', desde), Campo('hasta', hasta)
+
+    def mirar(self):
+        d, h = (arqueo_tasks._componentes_fecha(c.valor)
+                for c in (self.desde, self.hasta))
+        self.invertido |= bool(d and h and d > h)
+
+    def escribir(self, fecha):
+        arqueo_tasks._escribir_rango_fechas(self.desde, self.hasta, fecha, 0.02)
+
+
+BLANCO = '  /  /    '
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('previa, nueva, caso', [
-    ('05062026', '01072026', 'fecha nueva POSTERIOR (los 8 fallos del 31/08)'),
-    ('14082026', '05062026', 'fecha nueva ANTERIOR (el caso simetrico)'),
-    ('03072026', '03072026', 'misma fecha'),
+@pytest.mark.parametrize('desde, hasta, escrituras', [
+    (BLANCO, BLANCO, 2),
+    ('01/01/2026', '31/12/2026', 2),
+    ('01/01/2026', BLANCO, 2),
+    (BLANCO, '05/06/2026', 2),
+    ('05/06/2026', '05/06/2026', 2),   # heredada ANTERIOR (31/08/2026)
+    ('14/08/2026', '14/08/2026', 2),   # heredada POSTERIOR (el simetrico)
+    (' 1/ 7/2026', ' 1/ 7/2026', 2),
+    ('31/1 /    ', '31/12/2026', 3),   # a medias: no se sabe, tope
 ])
-def test_la_secuencia_nunca_deja_desde_mayor_que_hasta(previa, nueva, caso):
-    iso = lambda d: d[4:8] + d[2:4] + d[0:2]
-    invertidos = _rango_nunca_invertido(iso(previa), iso(previa), nueva)
-    assert invertidos == [], f'{caso}: rango invertido en {invertidos}'
+def test_el_rango_nunca_se_invierte(desde, hasta, escrituras):
+    f = Filtros(desde, hasta)
+    f.escribir('01072026')
+
+    assert not f.invertido
+    assert f.desde.valor == f.hasta.valor == '01/07/2026'
+    assert len(f.escritas) == escrituras
 
 
 @pytest.mark.unit
-def test_se_ensancha_el_tope_antes_de_escribir_la_fecha():
-    """Esta es la regresion.
+def test_si_no_se_pueden_leer_se_ensancha_el_tope_como_antes():
+    f = Filtros('05/06/2026', '05/06/2026', legible=False)
+    f.escribir('01072026')
 
-    Se lee del fuente real en vez de copiarlo, para que la prueba no pueda
-    quedarse con una version vieja del codigo (mismo criterio que
-    tests/test-fin-grupo.js en sical-robot).
-    """
-    fuente = inspect.getsource(arqueo_tasks._check_for_duplicates)
+    assert f.escritas == [('hasta', arqueo_tasks.FECHA_TOPE_SUPERIOR),
+                          ('desde', '01072026'), ('hasta', '01072026')]
+    assert not f.invertido
 
-    llamadas = re.findall(
-        r"_escribir_fecha\(\s*(\w+),\s*([\w'. ]+?),", fuente)
 
-    assert len(llamadas) == 3, f'se esperaban 3 escrituras, hay {llamadas}'
+@pytest.mark.unit
+def test_falla_si_escribir_un_campo_cambia_el_otro():
+    """Lo que busca SICAL es lo que hay al final en los DOS campos."""
+    f = Filtros(BLANCO, BLANCO)
+    escribir_hasta = f.hasta.send_keys
 
-    (campo1, val1), (campo2, _), (campo3, _) = llamadas
+    def y_estropea_desde(keys=None, **k):
+        escribir_hasta(keys, **k)
+        f.desde.valor = '01/01/2026'
+        return f.hasta
 
-    assert val1.strip() == 'FECHA_TOPE_SUPERIOR', (
-        'la primera escritura debe ensanchar el tope superior, no poner la '
-        f'fecha real; se encontro {val1!r}')
-    assert campo1 == 'to_date_field', 'el tope va en `hasta`'
-    assert campo2 == 'from_date_field', 'despues el `desde`'
-    assert campo3 == 'to_date_field', 'y al final se estrecha el `hasta`'
+    f.hasta.send_keys = y_estropea_desde
+    with pytest.raises(ValueError) as exc:
+        f.escribir('01072026')
+    assert 'fecha desde' in str(exc.value)
 
 
 @pytest.mark.unit

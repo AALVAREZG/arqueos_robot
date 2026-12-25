@@ -213,6 +213,13 @@ FINALIZE_SUFFIX = '_FIN'
 
 from sical_ui_utils import (
     PAUSA_CLIC, vigilar, vigilar_control, vigilar_ventana, wait_for_window,
+    SicalTapado,
+    en_otro_escritorio,
+    nombre_ventana,
+    poner_delante,
+    proceso_de,
+    ventana_activa,
+    ventana_en_punto,
 )
 
 def check_finalize_flag(texto: str) -> tuple:
@@ -359,28 +366,22 @@ def _validate_force_create(operation_data: Dict[str, Any],
 # (justamente `fecha_hasta`, 2|17) agota 10 s y se reporta un `path` en vez
 # del mensaje de SICAL. Ocho de los nueve fallos del 31/08/2026 son eso.
 #
-# La condicion se cumple porque FilOpera se REUTILIZA: cuando la tarea
-# anterior la deja abierta, los dos campos conservan su fecha.
+# Pasaba porque FilOpera se REUTILIZABA y conservaba la fecha de la tarea
+# anterior. Desde el 01/09/2026 se abre siempre nueva, pero no se da por hecho
+# lo que trae: se LEEN los dos campos y se elige el orden (`_orden_de_fechas`).
+# Un orden fijo no vale: falla en uno de los dos casos, fecha nueva anterior o
+# posterior a la que habia.
 #
-# Reordenar los campos no vale: escribir `hasta` primero deja el `desde`
-# viejo comparandose contra el `hasta` nuevo, y falla igual en el caso
-# simetrico (fecha nueva anterior a la que habia).
-#
-# Y VACIAR los campos tampoco es una salida: `{Ctrl}a` no lo procesa un
-# TMaskEdit de Delphi (solo funciona en campos de texto corrientes), asi que
-# no hay forma fiable de dejarlos en blanco por teclado.
-#
-# La salida es ENSANCHAR PRIMERO Y ESTRECHAR DESPUES, que no necesita vaciar
-# nada y es correcta venga la fecha nueva por delante o por detras:
+# Si no se entiende lo que hay, se ENSANCHA PRIMERO Y SE ESTRECHA DESPUES, que
+# es correcto en los dos casos a costa de una escritura mas:
 #
 #   1. `hasta` = 31/12/2099   -> cualquier `desde` heredado es <= ese tope
 #   2. `desde` = fecha        -> <= 31/12/2099
 #   3. `hasta` = fecha        -> == `desde`
 #
-# En ningun paso el `desde` supera al `hasta`, asi que la validacion no
-# dispara. La escritura en si va con ocho retrocesos por delante, que es lo
-# unico que deja el cursor en la primera posicion de la mascara; ver
-# `_escribir_fecha`.
+# VACIAR los campos no es una salida: `{Ctrl}a` no lo procesa un TMaskEdit de
+# Delphi. La escritura va con ocho retrocesos por delante, que es lo unico que
+# deja el cursor en la primera posicion de la mascara; ver `_escribir_fecha`.
 
 
 def _fecha_solo_digitos(fecha: Any, etiqueta: str) -> str:
@@ -413,37 +414,79 @@ FECHA_TOPE_SUPERIOR = '31122099'
 BORRAR_CAMPO_FECHA = '{BACK}' * 8
 
 
+def _componentes_fecha(leido: Optional[str]) -> Optional[tuple]:
+    """Lo que dice un campo de fecha: (año, mes, dia), () si esta en blanco, o
+    None si no se entiende (ilegible o a medias).
+
+    SICAL rellena los grupos con espacios, no con ceros: al salir del campo
+    deja "20/ 7/2026", que es exactamente 20/07/2026.
+    """
+    texto = leido or ''
+    partes = [p.strip() for p in texto.split('/')]
+    if len(partes) != 3:
+        return None
+    if not any(partes):
+        return ()
+    if not all(p.isdigit() for p in partes) or len(partes[2]) != 4:
+        return None
+    dia, mes, anio = (int(p) for p in partes)
+    return anio, mes, dia
+
+
 def _misma_fecha(leido: Optional[str], digitos: str) -> Optional[bool]:
     """Compara lo leido del campo con la fecha pedida, por COMPONENTES.
 
-    SICAL rellena los grupos con espacios, no con ceros: al salir del campo
-    deja "20/ 7/2026", que es exactamente 20/07/2026. Comparar quitando los
-    no-digitos daba "2072026" -- siete digitos -- y no igualaba nunca, asi que
-    la comprobacion rechazaba fechas perfectamente escritas.
+    Comparar quitando los no-digitos daba "2072026" -- siete digitos -- y no
+    igualaba nunca, asi que la comprobacion rechazaba fechas bien escritas.
 
-    Devuelve None cuando lo leido no se puede interpretar, para que quien
-    llame lo acepte en vez de tumbar la operacion.
+    None solo si el campo no se puede LEER, para que quien llame lo acepte en
+    vez de tumbar la operacion. Si se ve la mascara se ha leido: en blanco o a
+    medias es False. El 25/12/2026 quedo "31/1 /    " y se dio por bueno.
     """
-    partes = [p.strip() for p in (leido or '').split('/')]
-    if len(partes) != 3 or not all(p.isdigit() for p in partes):
+    if '/' not in (leido or ''):
         return None
-    dia, mes, anio = (int(p) for p in partes)
-    return (dia, mes, anio) == (int(digitos[0:2]), int(digitos[2:4]),
-                                int(digitos[4:8]))
+    return _componentes_fecha(leido) == (
+        int(digitos[4:8]), int(digitos[2:4]), int(digitos[0:2]))
+
+
+# Cuanto se espera a que SICAL procese las teclas antes de dar por malo lo
+# leido. Las procesa por su cuenta: leer al momento puede dar la fecha a medias.
+PLAZO_LECTURA_FECHA = 0.5
+
+
+def _comprobar_fecha(campo, digitos: str) -> tuple:
+    """(coincide, leido), con `coincide` como en `_misma_fecha`. Vuelve en
+    cuanto coincide o si el campo no se puede leer."""
+    visto = {}
+
+    def decidido():
+        try:
+            visto['leido'] = campo.get_value()
+        except Exception as e:  # noqa: BLE001 - leer no debe tumbar la tarea
+            visto['leido'] = f'({e})'
+            visto['coincide'] = None
+            return True
+        visto['coincide'] = _misma_fecha(visto['leido'], digitos)
+        return visto['coincide'] is not False
+
+    vigilar(decidido, PLAZO_LECTURA_FECHA)
+    return visto['coincide'], visto['leido']
 
 
 def _escribir_fecha(campo, digitos: str, etiqueta: str, wait_time: float) -> None:
     """Escribe la fecha y comprueba que el campo quedo con ella.
 
-    La comprobacion no bloquea cuando el campo no se puede LEER (get_value
-    devuelve None o vacio): distinguir "no legible" de "vacio" no es posible,
-    y tumbar una operacion buena por no poder leer un campo seria peor que el
-    fallo del que protege. Mismo criterio que `nombra_operacion` en la captura
-    de contables. Solo se falla cuando se lee un valor y discrepa.
+    La comprobacion no bloquea cuando el campo no se puede LEER: tumbar una
+    operacion buena por eso seria peor que el fallo del que protege. Mismo
+    criterio que `nombra_operacion` en la captura de contables. Se falla cuando
+    se lee algo y no es la fecha pedida.
+
+    El segundo intento usa la pausa larga de siempre, por si la corta fue la
+    causa de que se perdiera algun digito.
     """
     esperado = _fecha_con_barras(digitos)
 
-    for intento in (1, 2):
+    for intento, pausa in ((1, PAUSA_CLIC), (2, 0.5)):
         # Ocho retrocesos y luego los ocho digitos.
         #
         # Los retrocesos borran hacia atras y arrastran el cursor con ellos,
@@ -459,26 +502,17 @@ def _escribir_fecha(campo, digitos: str, etiqueta: str, wait_time: float) -> Non
         #   - `{Home}`: la mascara se come el `0` inicial del mes. Medido el
         #     01/09/2026 -- pidiendo 20/07/2026 el campo quedaba en
         #     "20/ 7/2026", dos intentos seguidos.
-        campo.click()
+        campo.click(wait_time=pausa)
         campo.send_keys(BORRAR_CAMPO_FECHA, interval=0.01, wait_time=wait_time)
         campo.send_keys(digitos, interval=0.01, wait_time=wait_time,
                         send_enter=True)
 
-        try:
-            leido = campo.get_value()
-        except Exception as e:  # noqa: BLE001 - leer no debe tumbar la tarea
-            log_warn(arqueo_logger, 'DUP-CHECK',
-                     f'{etiqueta}: no se pudo leer el campo ({e}); se acepta')
-            return
-
-        coincide = _misma_fecha(leido, digitos)
-
+        coincide, leido = _comprobar_fecha(campo, digitos)
         if coincide:
             return
-
         if coincide is None:
             log_warn(arqueo_logger, 'DUP-CHECK',
-                     f'{etiqueta}: no se pudo interpretar "{leido}" tras '
+                     f'{etiqueta}: no se pudo leer el campo ("{leido}") tras '
                      f'escribir {esperado}; se acepta y sigue')
             return
 
@@ -488,6 +522,61 @@ def _escribir_fecha(campo, digitos: str, etiqueta: str, wait_time: float) -> Non
 
     raise ValueError(
         f'{etiqueta}: no se pudo escribir {esperado} en el campo de fecha')
+
+
+def _orden_de_fechas(desde: Optional[tuple], hasta: Optional[tuple],
+                     nueva: tuple) -> str:
+    """En que orden escribir `nueva` en los dos campos sin que `desde` quede
+    nunca por encima de `hasta`, que es lo que hace saltar el modal de Error.
+
+    'tope' -- ensanchar antes el `hasta` -- vale siempre, pero cuesta una
+    escritura mas: solo cuando no se sabe que hay en los campos.
+    """
+    if desde is None or hasta is None:
+        return 'tope'
+    if not hasta or nueva <= hasta:
+        return 'desde-hasta'
+    if not desde or desde <= nueva:
+        return 'hasta-desde'
+    return 'tope'
+
+
+def _escribir_rango_fechas(desde_field, hasta_field, fecha: str,
+                           wait_time: float) -> None:
+    """Deja `fecha` en los dos campos, con las escrituras justas."""
+    inicio = time.monotonic()
+
+    def leer(campo):
+        try:
+            return campo.get_value()
+        except Exception:  # noqa: BLE001 - ilegible: se va al orden 'tope'
+            return None
+
+    antes = leer(desde_field), leer(hasta_field)
+    orden = _orden_de_fechas(
+        *(_componentes_fecha(v) for v in antes),
+        (int(fecha[4:8]), int(fecha[2:4]), int(fecha[0:2])))
+
+    if orden == 'tope':
+        _escribir_fecha(hasta_field, FECHA_TOPE_SUPERIOR, 'tope provisional',
+                        wait_time)
+    pasos = [(desde_field, 'fecha desde'), (hasta_field, 'fecha hasta')]
+    if orden == 'hasta-desde':
+        pasos.reverse()
+    for campo, etiqueta in pasos:
+        _escribir_fecha(campo, fecha, etiqueta, wait_time)
+
+    # Escribir el segundo pudo cambiar el primero: lo que busca SICAL es lo que
+    # haya al final, no lo que se comprobo por el camino.
+    campo, etiqueta = pasos[0]
+    coincide, leido = _comprobar_fecha(campo, fecha)
+    if coincide is False:
+        raise ValueError(f'{etiqueta}: al terminar quedo "{leido}" y se pedia '
+                         f'"{_fecha_con_barras(fecha)}"')
+
+    run_trace.event('fechas', orden=orden, desde_antes=antes[0],
+                    hasta_antes=antes[1],
+                    segundos=round(time.monotonic() - inicio, 3))
 
 
 # =============================================================================
@@ -598,7 +687,14 @@ def _cerrar_ventana_sical(patron: str, etiqueta: str, fase: str = 'DUP-CHECK') -
     if not ventana:
         return True
 
-    _despachar_modales(ventana)
+    crono = _Cronometro()
+    modales = _despachar_modales(ventana)
+    crono.marca('modales_s')
+
+    def cerrada(boton_usado):
+        run_trace.event('cierre', ventana=etiqueta, modales=modales,
+                        boton=boton_usado, **crono.tramos)
+        return boton_usado is not None
 
     for locator in ('class:"TBitBtn" and name:"Salir"', 'name:"Cerrar"'):
         try:
@@ -606,6 +702,8 @@ def _cerrar_ventana_sical(patron: str, etiqueta: str, fase: str = 'DUP-CHECK') -
                                  raise_error=False)
         except Exception:  # noqa: BLE001
             boton = None
+        nombre = 'salir' if 'Salir' in locator else 'cerrar'
+        crono.marca(f'buscar_{nombre}_s')
         if not boton:
             continue
 
@@ -614,12 +712,14 @@ def _cerrar_ventana_sical(patron: str, etiqueta: str, fase: str = 'DUP-CHECK') -
         except Exception:  # noqa: BLE001
             continue
 
-        if _esperar_cierre(ventana, patron, timeout=3.0):
-            return True
+        cerro = _esperar_cierre(ventana, patron, timeout=3.0)
+        crono.marca(f'esperar_{nombre}_s')
+        if cerro:
+            return cerrada(nombre)
 
     log_warn(arqueo_logger, fase,
              'no se pudo cerrar la ventana ' + etiqueta)
-    return False
+    return cerrada(None)
 
 
 def _dejar_sical_sin_ventanas_de_consulta() -> None:
@@ -756,21 +856,12 @@ def _check_for_duplicates(datos_arqueo: Dict[str, Any], result: OperationResult,
         tercero_field.double_click(wait_time=PAUSA_CLIC)
         tercero_field.send_keys(datos_arqueo['tercero'], interval=interval, wait_time=wait_time, send_enter=True)
 
-        # Date range (same date for from and to).
-        # Se ensancha primero el tope superior y se estrecha al final: ver el
-        # bloque de comentarios sobre los campos de fecha, arriba. FilOpera
-        # puede llegar reutilizada con la fecha de la tarea anterior, y
-        # escribir un `desde` posterior al `hasta` que hay levanta un modal de
-        # Error que desplaza todos los localizadores `2|N`.
+        # Date range (same date for from and to)
         fecha = _fecha_solo_digitos(datos_arqueo['fecha'], 'fecha del arqueo')
-
-        from_date_field = filtros_window.find(FILTROS_FORM_PATHS['fecha_desde'])
-        to_date_field = filtros_window.find(FILTROS_FORM_PATHS['fecha_hasta'])
-
-        _escribir_fecha(to_date_field, FECHA_TOPE_SUPERIOR,
-                        'tope provisional', wait_time)
-        _escribir_fecha(from_date_field, fecha, 'fecha desde', wait_time)
-        _escribir_fecha(to_date_field, fecha, 'fecha hasta', wait_time)
+        _escribir_rango_fechas(
+            filtros_window.find(FILTROS_FORM_PATHS['fecha_desde']),
+            filtros_window.find(FILTROS_FORM_PATHS['fecha_hasta']),
+            fecha, wait_time)
 
         # Caja
         caja_field = filtros_window.find(FILTROS_FORM_PATHS['caja'])
@@ -971,7 +1062,14 @@ def operacion_arqueo(operation_data: Dict[str, Any],
         # Setup SICAL window
         notify_step('Opening SICAL window')
 
-        if not setup_sical_window(window_manager):
+        try:
+            abierta = setup_sical_window(window_manager)
+        except SicalTapado as e:
+            result.status = OperationStatus.FAILED
+            result.error = str(e)
+            return result
+
+        if not abierta:
             result.status = OperationStatus.FAILED
             result.error = "Failed to open SICAL window"
             log_fail(arqueo_logger, 'SICAL-OPEN', 'could not open the arqueo window')
@@ -1270,6 +1368,22 @@ class _ArbolMenu:
         r, a = item.BoundingRectangle, self.control.BoundingRectangle
         return r.bottom > r.top and a.top <= r.top and r.bottom <= a.bottom
 
+    def tapa_el_clic(self, item):
+        """Que ventana recibiria el clic en `item`, o None si es el menu."""
+        r = item.BoundingRectangle
+        hay = ventana_en_punto((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        if hay == self.control.NativeWindowHandle:
+            return None
+        return nombre_ventana(hay)
+
+    def quita_el_teclado(self):
+        """Que ventana recibiria las teclas, o None si es de SICAL."""
+        activa = ventana_activa()
+        if activa and proceso_de(activa) == proceso_de(
+                self.control.NativeWindowHandle):
+            return None
+        return nombre_ventana(activa)
+
     def desplegar(self, nombres):
         for rama in self.ruta(nombres[:-1]):
             rama.SendKeys('{ADD}', waitTime=0.01)
@@ -1290,10 +1404,14 @@ def abrir_ventana_opcion_en_menu(menu_a_buscar, rapido: bool = True):
                 la siguiente apertura si encuentre su hoja a la vista.
     Con `rapido=False` va al completo sin intentar los otros dos.
 
-    Nunca hace doble clic en una hoja que no este a la vista.'''
+    Nunca hace doble clic en una hoja que no este a la vista, ni pulsa ni teclea
+    si lo que hay delante no es SICAL: lanza SicalTapado.'''
     inicio = time.monotonic()
     app = windows.find_window('regex:.*FMenuSical', raise_error=False,
                               timeout=10.0, wait_time=PAUSA_CLIC)
+    if not app and en_otro_escritorio('FMenuSical'):
+        raise SicalTapado('SICAL esta en otro escritorio de Windows: ponte en '
+                          'el suyo y repite la tarea')
     if not app:
         log_fail(arqueo_logger, 'SICAL-OPEN', 'SICAL main menu window not found - app may be closed')
         return False
@@ -1307,7 +1425,22 @@ def abrir_ventana_opcion_en_menu(menu_a_buscar, rapido: bool = True):
     def visible(plazo):
         return vigilar(lambda: arbol.a_la_vista(hoja), plazo)
 
+    estorbaba = []
+
+    def despejar(estorbo):
+        try:
+            habia = poner_delante(app, arbol.control, estorbo)
+        except SicalTapado as e:
+            log_fail(arqueo_logger, 'SICAL-OPEN', str(e))
+            run_trace.event('menu', opcion=menu_a_buscar[-1], camino=None,
+                            tapado=str(e))
+            raise
+        if habia:
+            estorbaba.append(habia)
+
     camino = 'directo' if rapido and visible(0) else None
+    if not camino:
+        despejar(arbol.quita_el_teclado)
     if rapido and not camino:
         arbol.desplegar(menu_a_buscar)
         camino = 'rama' if visible(0.5) else None
@@ -1321,6 +1454,7 @@ def abrir_ventana_opcion_en_menu(menu_a_buscar, rapido: bool = True):
         camino = 'completo' if visible(1.0) else None
 
     if camino:
+        despejar(lambda: arbol.tapa_el_clic(hoja))
         hoja.DoubleClick(simulateMove=False, waitTime=PAUSA_CLIC)
     else:
         log_warn(arqueo_logger, 'SICAL-OPEN',
@@ -1330,7 +1464,8 @@ def abrir_ventana_opcion_en_menu(menu_a_buscar, rapido: bool = True):
         'menu', opcion=menu_a_buscar[-1], camino=camino,
         buscar_menu_s=round(menu_encontrado - inicio, 3),
         leer_arbol_s=round(arbol_leido - menu_encontrado, 3),
-        recorrer_s=round(time.monotonic() - arbol_leido, 3))
+        recorrer_s=round(time.monotonic() - arbol_leido, 3),
+        estorbaba=estorbaba or None)
     return camino is not None
 
 
@@ -1378,11 +1513,11 @@ def _campo_num_orden(ventana_arqueo):
 
 
 class _Cronometro:
-    """Tiempo de cada tramo del panel, para el rastro.
+    """Tiempo de cada tramo, para el rastro.
 
-    `buscar_*` es localizar el campo y `escribir_*` el clic y las teclas. SICAL
-    procesa las teclas por su cuenta: si va retrasado, lo que tarde se nota en
-    el tramo SIGUIENTE, no en el que las mando.
+    En el panel, `buscar_*` es localizar el campo y `escribir_*` el clic y las
+    teclas. SICAL procesa las teclas por su cuenta: si va retrasado, lo que
+    tarde se nota en el tramo SIGUIENTE, no en el que las mando.
     """
 
     def __init__(self):
